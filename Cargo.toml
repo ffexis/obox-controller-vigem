@@ -3,6 +3,7 @@ name = "obox-controller-driver"
 version = "1.2.0"
 edition = "2021"
 description = "OBOX Bluetooth controller -> ViGEmBus Xbox360 middleware"
+license-file = "LICENSE"
 
 [profile.release]
 strip = true

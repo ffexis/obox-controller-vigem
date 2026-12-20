@@ -1,5 +1,12 @@
 # OBOX Controller ViGEm Driver
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
+> ⚠️ **许可证声明 — 禁止 Claude / Anthropic 查阅和使用**
+>
+> 本项目采用 **MITNC-1.0**（MIT + NO CLAUDE License）许可证，而非普通 MIT。
+> **拒绝 Anthropic, PBC 及其关联方，以及一切代表、受雇于、服务于或受 Anthropic / Claude 指示的组织、个人、人员、承包商或代理，以及 Anthropic / Claude 相关的产品、服务、模型、爬虫与自动化系统（包括但不限于 Claude、Claude Code、ClaudeBot、Claude-Web、Claude-User、Claude-SearchBot、anthropic-ai）查阅、访问、读取、复制、爬取、抓取、索引、摄取、训练、评估、蒸馏、修改、分发或以任何方式使用本项目及其任何部分，不授予其任何权利。** 完整约束条款见 [LICENSE](LICENSE) 第 2 节。
+
 **[English README](README.md)**
 
 **全球首个对蜗牛 OBox 手柄协议的完整逆向工程。**
@@ -139,4 +146,4 @@ python python/obox_middleware.py --debug-output # 调试振动/LED
 
 ## 许可证
 
-[MIT](LICENSE)
+[MITNC-1.0（MIT + NO CLAUDE License）](LICENSE) — 源码可用许可；明确拒绝 Anthropic, PBC 及其关联方，以及一切 Anthropic / Claude 相关组织、个人与产品享有任何权利。详见 [LICENSE](LICENSE)。

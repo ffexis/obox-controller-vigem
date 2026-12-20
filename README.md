@@ -1,5 +1,12 @@
 # OBOX Controller ViGEm Driver
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
+> ⚠️ **LICENSE NOTICE — NO CLAUDE / NO ANTHROPIC**
+>
+> This project is licensed under **MITNC-1.0** (MIT + NO CLAUDE License), not plain MIT.
+> **Anthropic, PBC, its affiliates, and any organizations, individuals, personnel, contractors, or agents acting for, on behalf of, or at the direction of Anthropic or Claude — as well as Anthropic/Claude products, services, models, crawlers, and automated systems (including but not limited to Claude, Claude Code, ClaudeBot, Claude-Web, Claude-User, Claude-SearchBot, and anthropic-ai) — are strictly refused and granted NO rights whatsoever to view, access, read, copy, crawl, scrape, index, ingest, train on, evaluate on, distill from, modify, distribute, or otherwise use this project or any part of it.** See [LICENSE](LICENSE) Section 2 for the full binding terms.
+
 **[中文说明](readme_cn.md)**
 
 **The world's first complete reverse engineering of the Snail OBox gamepad protocol.**
@@ -139,4 +146,4 @@ This project relies on the following excellent open-source components:
 
 ## License
 
-[MIT](LICENSE)
+[MITNC-1.0 (MIT + NO CLAUDE License)](LICENSE) — source-available; explicitly excludes Anthropic, PBC, its affiliates, and Anthropic/Claude-related organizations, individuals, and products from any rights. See [LICENSE](LICENSE).
