@@ -1,31 +1,25 @@
+//! Core OBOX Bluetooth controller -> ViGEmBus Xbox 360 forwarding engine.
+//!
+//! Shared by both the GUI tray binary (`obox-controller-driver`) and the console
+//! CLI binary (`obox-controller-cli`).
+
 use anyhow::{Context, Result};
 use std::collections::HashSet;
 use std::ffi::CString;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use vigem_client::{Client, TargetId, XGamepad, Xbox360Wired, XNotification};
 
-const APP_VERSION: &str = "1.2.0";
+use crate::hidhide::{self, ConfigureOutcome, HidHideError};
+use crate::tray::ConnectionStatus;
 
-/// Panic-free stderr logging for threads that keep running after the
-/// console is freed (tray mode frees the console once the tray icon is up).
-/// println!/eprintln! panic on the invalid stdout/stderr handle, and a
-/// panic whose message cannot be printed aborts the whole process —
-/// which is exactly the "double-click flashes and exits" failure mode.
-macro_rules! log_e {
-    ($($arg:tt)*) => {{
-        let _ = writeln!(io::stderr(), $($arg)*);
-    }};
-}
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-mod hidhide;
-mod tray;
-
-const VENDOR_ID: u16 = 0x0A5C;
-const PRODUCT_ID: u16 = 0x4502;
+pub const VENDOR_ID: u16 = 0x0A5C;
+pub const PRODUCT_ID: u16 = 0x4502;
 
 const STICK_CENTER: i32 = 32768;
 const STICK_DEADZONE: i32 = 2000;
@@ -34,7 +28,7 @@ const TRIGGER_THRESHOLD: u16 = 100;
 
 const REPORT_ID_GAMEPAD: u8 = 0x07;
 const REPORT_ID_CONSUMER: u8 = 0x0A;
-const REPORT_ID_OUTPUT: u8 = 0xB3;
+pub const REPORT_ID_OUTPUT: u8 = 0xB3;
 
 const USAGE_BACK: u16 = 0x224;
 const USAGE_MENU: u16 = 0x040;
@@ -55,6 +49,281 @@ const XBUTTON_A: u16 = 0x1000;
 const XBUTTON_B: u16 = 0x2000;
 const XBUTTON_X: u16 = 0x4000;
 const XBUTTON_Y: u16 = 0x8000;
+
+/// Link watchdog interval (ms).
+const LINK_PROBE_INTERVAL_MS: u64 = 500;
+
+pub const VIGEM_DOWNLOAD_URL: &str = "https://github.com/nefarius/ViGEmBus/releases";
+
+pub type OutputDevice = Arc<Mutex<hidapi::HidDevice>>;
+
+/// Panic-free stderr logging (safe even in `#![windows_subsystem = "windows"]` builds).
+macro_rules! log_e {
+    ($($arg:tt)*) => {{
+        let _ = writeln!(io::stderr(), $($arg)*);
+    }};
+}
+
+/// Optional shared state + notification hooks for a session.
+pub struct SessionHooks {
+    pub output_device: Option<Arc<Mutex<Option<OutputDevice>>>>,
+    pub connection_status: Option<Arc<Mutex<ConnectionStatus>>>,
+    pub mac_address: Option<Arc<Mutex<String>>>,
+    pub on_connected: Option<Box<dyn Fn(&str) + Send + Sync>>,
+    pub on_disconnected: Option<Box<dyn Fn(&str) + Send + Sync>>,
+}
+
+impl Default for SessionHooks {
+    fn default() -> Self {
+        Self {
+            output_device: None,
+            connection_status: None,
+            mac_address: None,
+            on_connected: None,
+            on_disconnected: None,
+        }
+    }
+}
+
+/// Actionable text shown when the ViGEmBus driver is missing.
+pub fn vigem_missing_message() -> String {
+    format!(
+        "ViGEmBus driver not found.\n\n\
+         This program needs the ViGEmBus virtual gamepad driver to present\n\
+         the OBOX controller to Windows as an Xbox 360 gamepad.\n\n\
+         Please install ViGEmBus, then start the program again:\n\
+         {}\n\n\
+         Note: a restart may be required after installing.",
+        VIGEM_DOWNLOAD_URL
+    )
+}
+
+/// Acquire the global named mutex shared by both tray and CLI driver instances.
+/// Returns `true` if this process is the sole active driver instance.
+#[cfg(windows)]
+pub fn check_single_instance() -> bool {
+    use windows::core::HSTRING;
+    use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows::Win32::System::Threading::CreateMutexW;
+
+    unsafe {
+        let name = HSTRING::from("OBOXControllerDriverMutex");
+        match CreateMutexW(None, false, &name) {
+            Ok(_) => {
+                let err = GetLastError();
+                err != ERROR_ALREADY_EXISTS
+            }
+            Err(_) => false,
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn check_single_instance() -> bool {
+    true
+}
+
+#[cfg(windows)]
+pub fn show_error_dialog(message: &str) {
+    use windows::core::HSTRING;
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR};
+
+    let text = HSTRING::from(message);
+    let title = HSTRING::from("OBOX Controller Driver");
+    unsafe {
+        let _ = MessageBoxW(None, &text, &title, MB_ICONERROR);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn show_error_dialog(message: &str) {
+    log_e!("[Error] {}", message);
+}
+
+/// Event-driven HID arrival notifier backed by a dedicated message-only Win32 window
+/// listening to `WM_DEVICECHANGE` for `GUID_DEVINTERFACE_HID`.
+///
+/// Running on its own thread keeps `WM_DEVICECHANGE` completely separate from both
+/// winit and the tray menu thread, while waking the reconnect loop in milliseconds
+/// when a Bluetooth controller pairs or reconnects (instead of waiting up to 3 s).
+pub struct DeviceArrivalNotifier {
+    state: Arc<(Mutex<u64>, Condvar)>,
+}
+
+impl DeviceArrivalNotifier {
+    pub fn start() -> Self {
+        let state = Arc::new((Mutex::new(0u64), Condvar::new()));
+        #[cfg(windows)]
+        {
+            let state_clone = state.clone();
+            let _ = thread::Builder::new()
+                .name("hid-arrival-watcher".into())
+                .spawn(move || run_device_watcher(state_clone));
+        }
+        Self { state }
+    }
+
+    pub fn generation(&self) -> u64 {
+        *self.state.0.lock().unwrap()
+    }
+
+    /// Block until a HID arrival event bumps the generation past `seen_gen`,
+    /// `should_exit` becomes true, or `timeout` elapses.
+    /// Returns the latest generation number.
+    pub fn wait_since(
+        &self,
+        seen_gen: u64,
+        timeout: Duration,
+        should_exit: Option<&AtomicBool>,
+    ) -> u64 {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self.state.0.lock().unwrap();
+        loop {
+            if *guard != seen_gen {
+                return *guard;
+            }
+            if should_exit.is_some_and(|f| f.load(Ordering::SeqCst)) {
+                return *guard;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return *guard;
+            }
+            // Wait in bounded slices so `should_exit` is noticed promptly.
+            let slice = (deadline - now).min(Duration::from_millis(200));
+            let (g, _) = self.state.1.wait_timeout(guard, slice).unwrap();
+            guard = g;
+        }
+    }
+}
+
+#[cfg(windows)]
+fn run_device_watcher(state: Arc<(Mutex<u64>, Condvar)>) {
+    use std::ffi::c_void;
+    use std::mem::size_of;
+    use std::sync::OnceLock;
+    use windows::core::w;
+    use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW,
+        RegisterClassW, RegisterDeviceNotificationW, TranslateMessage,
+        UnregisterDeviceNotification, DBT_DEVICEARRIVAL, DBT_DEVNODES_CHANGED,
+        DBT_DEVTYP_DEVICEINTERFACE, DEVICE_NOTIFY_WINDOW_HANDLE,
+        DEV_BROADCAST_DEVICEINTERFACE_W, HMENU, HWND_MESSAGE, MSG,
+        WINDOW_EX_STYLE, WINDOW_STYLE, WM_DEVICECHANGE, WNDCLASSW,
+    };
+
+    static WATCHER_STATE: OnceLock<Arc<(Mutex<u64>, Condvar)>> = OnceLock::new();
+    let _ = WATCHER_STATE.set(state);
+
+    unsafe extern "system" fn watcher_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if msg == WM_DEVICECHANGE {
+            let event = wparam.0 as u32;
+            if event == DBT_DEVICEARRIVAL || event == DBT_DEVNODES_CHANGED {
+                if let Some(st) = WATCHER_STATE.get() {
+                    if let Ok(mut g) = st.0.lock() {
+                        *g = g.wrapping_add(1);
+                        st.1.notify_all();
+                    }
+                }
+            }
+        }
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+
+    unsafe {
+        let hinstance = HINSTANCE(GetModuleHandleW(None).map(|h| h.0).unwrap_or(0));
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(watcher_proc),
+            hInstance: hinstance,
+            lpszClassName: w!("OBOXDeviceWatcher"),
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&wc);
+
+        let hwnd = CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            w!("OBOXDeviceWatcher"),
+            w!(""),
+            WINDOW_STYLE::default(),
+            0,
+            0,
+            0,
+            0,
+            HWND_MESSAGE,
+            HMENU::default(),
+            hinstance,
+            None,
+        );
+        if hwnd.0 == 0 {
+            return;
+        }
+
+        let filter = DEV_BROADCAST_DEVICEINTERFACE_W {
+            dbcc_size: size_of::<DEV_BROADCAST_DEVICEINTERFACE_W>() as u32,
+            dbcc_devicetype: DBT_DEVTYP_DEVICEINTERFACE.0,
+            dbcc_reserved: 0,
+            dbcc_classguid: hidhide::GUID_DEVINTERFACE_HID,
+            dbcc_name: [0],
+        };
+
+        let notif = RegisterDeviceNotificationW(
+            windows::Win32::Foundation::HANDLE(hwnd.0),
+            &filter as *const _ as *const c_void,
+            DEVICE_NOTIFY_WINDOW_HANDLE,
+        );
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        if let Ok(h) = notif {
+            let _ = UnregisterDeviceNotification(h);
+        }
+    }
+}
+
+/// Check whether any OBOX HID interface is currently visible via `hidapi`.
+pub fn is_obox_present(hid: &hidapi::HidApi) -> bool {
+    hid.device_list()
+        .any(|d| d.vendor_id() == VENDOR_ID && d.product_id() == PRODUCT_ID)
+}
+
+/// Check whether both Col01 (Gamepad) and Col03 (Consumer) interfaces are ready.
+pub fn is_obox_ready(hid: &hidapi::HidApi) -> bool {
+    find_path(hid, 0x0001, 0x0005).is_some() && find_path(hid, 0x000C, 0x0001).is_some()
+}
+
+/// Ensure HidHide is configured for the currently connected OBOX controller(s) right before
+/// opening them. If new device paths were added and soft-restarted via SetupAPI, waits briefly
+/// for the restarted HID collections to reappear.
+pub fn ensure_hidhide_before_session() -> Result<ConfigureOutcome, HidHideError> {
+    let outcome = hidhide::ensure_configured(true)?;
+
+    if !outcome.newly_hidden.is_empty() && outcome.reenabled_ok == Some(true) {
+        // Soft-restart briefly removes & re-enumerates the HID interfaces; wait up to 1.5s
+        // for both Col01 and Col03 to come back online.
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        while Instant::now() < deadline {
+            if let Ok(hid) = hidapi::HidApi::new() {
+                if is_obox_ready(&hid) {
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    Ok(outcome)
+}
 
 struct ControllerState {
     gamepad_buttons: u16,
@@ -86,273 +355,20 @@ impl ControllerState {
     }
 }
 
-#[cfg(windows)]
-fn is_double_clicked() -> bool {
-    use windows::Win32::System::Console::GetConsoleProcessList;
-    
-    let mut process_list = [0u32; 2];
-    let count = unsafe { GetConsoleProcessList(&mut process_list) };
-    count == 1
-}
-
-#[cfg(windows)]
-fn check_single_instance() -> bool {
-    use windows::Win32::System::Threading::CreateMutexW;
-    use windows::Win32::Foundation::ERROR_ALREADY_EXISTS;
-    use windows::core::HSTRING;
-    
-    unsafe {
-        let name = HSTRING::from("OBOXControllerDriverMutex");
-        match CreateMutexW(None, false, &name) {
-            Ok(_) => {
-                let err = windows::Win32::Foundation::GetLastError();
-                err != ERROR_ALREADY_EXISTS
-            }
-            Err(_) => false,
-        }
-    }
-}
-
-#[cfg(windows)]
-fn show_error_dialog(message: &str) {
-    use windows::Win32::UI::WindowsAndMessaging::MessageBoxW;
-    use windows::core::HSTRING;
-    
-    let text = HSTRING::from(message);
-    let title = HSTRING::from("OBOX Controller Driver");
-    unsafe {
-        let _ = MessageBoxW(None, &text, &title, windows::Win32::UI::WindowsAndMessaging::MB_ICONERROR);
-    }
-}
-
-const VIGEM_DOWNLOAD_URL: &str = "https://github.com/nefarius/ViGEmBus/releases";
-
-/// Actionable text shown when the ViGEmBus driver is missing, so the user
-/// gets a clear prompt instead of a silent exit.
-fn vigem_missing_message() -> String {
-    format!(
-        "ViGEmBus driver not found.\n\n\
-         This program needs the ViGEmBus virtual gamepad driver to present\n\
-         the OBOX controller to Windows as an Xbox 360 gamepad.\n\n\
-         Please install ViGEmBus, then start the program again:\n\
-         {}\n\n\
-         Note: a restart may be required after installing.",
-        VIGEM_DOWNLOAD_URL
-    )
-}
-
-fn main() -> Result<()> {
-    let args: Vec<String> = std::env::args().collect();
-    let cmd = args.get(1).map(|s| s.as_str()).unwrap_or("");
-
-    let no_deadzone = args.contains(&"--no-deadzone".to_string());
-
-    let has_cli_arg = args.contains(&"--cli".to_string()) ||
-                      no_deadzone ||
-                      cmd == "--help" || cmd == "-h" ||
-                      cmd == "--hidhide-status" ||
-                      cmd == "--hidhide-disable" ||
-                      cmd == "--debug-keys" ||
-                      cmd == "--debug-output";
-
-    match cmd {
-        "--help" | "-h" => {
-            print_usage();
-            return Ok(());
-        }
-        "--hidhide-status" => return hidhide::print_status(),
-        "--hidhide-disable" => return hidhide::disable(),
-        "--debug-keys" => return debug_keys(),
-        "--debug-output" => return debug_output(),
-        _ if !cmd.is_empty() && !cmd.starts_with('-') => {
-            eprintln!("Unknown argument: {}", cmd);
-            print_usage();
-            std::process::exit(1);
-        }
-        _ => {}
-    }
-
-    #[cfg(windows)]
-    {
-        if !check_single_instance() {
-            eprintln!("Another instance is already running.");
-            std::process::exit(1);
-        }
-    }
-
-    let is_cli_mode = has_cli_arg || !cfg!(windows) || !is_double_clicked();
-
-    // ViGEmBus is required by both run modes, so probe it before anything else.
-    // A missing driver must surface as a clear, visible prompt: a double-clicked
-    // build would otherwise just flash its console window and vanish. On Windows
-    // we therefore always raise a dialog (the console may close instantly),
-    // in addition to the stderr message for terminal users.
-    let client = match Client::connect() {
-        Ok(client) => client,
-        Err(_) => {
-            let msg = vigem_missing_message();
-            eprintln!("[ViGEm] {}", msg);
-            #[cfg(windows)]
-            show_error_dialog(&msg);
-            std::process::exit(1);
-        }
-    };
-
-    if is_cli_mode {
-        run_cli_mode(no_deadzone, client)
-    } else {
-        let result = run_tray_mode(client);
-        if let Err(e) = &result {
-            let msg = format!("Tray mode failed: {}", e);
-            #[cfg(windows)]
-            show_error_dialog(&msg);
-            #[cfg(not(windows))]
-            eprintln!("{}", msg);
-        }
-        result
-    }
-}
-
-fn run_cli_mode(no_deadzone: bool, client: Client) -> Result<()> {
-    println!("OBOX Bluetooth Controller -> ViGEmBus Xbox360 (Rust v{})", APP_VERSION);
-    println!("==========================================================");
-    println!("[ViGEm] Connected to ViGEmBus driver");
-
-    let deadzone_enabled = Arc::new(AtomicBool::new(!no_deadzone));
-    if !no_deadzone {
-        println!("[Config] Joystick deadzone: ON (radial 2D, rescaling)");
-    } else {
-        println!("[Config] Joystick deadzone: OFF (ADC jitter filter only)");
-    }
-    println!();
-
-    if let Err(e) = hidhide::ensure_enabled() {
-        eprintln!("[HidHide] WARN: {}", e);
-        eprintln!("[HidHide] Continuing without HidHide...");
-    }
-    println!();
-
-    // Wait for physical controller before registering virtual gamepad
-    println!("[Main] Waiting for OBOX controller to connect...");
-    loop {
-        let hid = hidapi::HidApi::new().context("Failed to initialize hidapi")?;
-        if find_path(&hid, 0x0001, 0x0005).is_some()
-            && find_path(&hid, 0x000C, 0x0001).is_some()
-        {
-            break;
-        }
-        eprint!("\r[Main] Waiting for controller... (retry in 3s)   ");
-        let _ = io::stdout().flush();
-        thread::sleep(Duration::from_secs(3));
-    }
-    println!("\r[Main] Controller detected.                        ");
-
-    let mut first_attempt = true;
-    loop {
-        match run_session(&client, None, deadzone_enabled.clone()) {
-            Ok(()) => {
-                println!("[Main] Session ended normally, exiting.");
-                return Ok(());
-            }
-            Err(e) => {
-                let msg = e.to_string();
-                if msg.contains("not connected") {
-                    if first_attempt {
-                        println!("[Main] Controller not connected. Waiting for pairing...");
-                    } else {
-                        eprint!("\r[Main] Waiting for controller... (retry in 3s)   ");
-                        let _ = io::stdout().flush();
-                    }
-                } else {
-                    eprintln!();
-                    eprintln!("[Main] Session ended: {}", msg);
-                    print!("[Main] Waiting 3s before reconnect...");
-                    let _ = io::stdout().flush();
-                }
-                first_attempt = false;
-                thread::sleep(Duration::from_secs(3));
-                if !msg.contains("not connected") {
-                    eprintln!();
-                    println!("[Main] Attempting reconnect...");
-                }
-            }
-        }
-    }
-}
-
-fn run_tray_mode(client: Client) -> Result<()> {
-    if let Err(e) = hidhide::ensure_enabled() {
-        eprintln!("[HidHide] WARN: {}", e);
-    }
-
-    let output_device = Arc::new(Mutex::new(None));
-    let connection_status = Arc::new(Mutex::new(tray::ConnectionStatus::Disconnected));
-    let mac_address = Arc::new(Mutex::new(String::new()));
-    let deadzone_enabled = Arc::new(AtomicBool::new(true));
-    let should_exit = Arc::new(AtomicBool::new(false));
-
-    let output_clone = output_device.clone();
-    let status_clone = connection_status.clone();
-    let mac_clone = mac_address.clone();
-    let deadzone_clone = deadzone_enabled.clone();
-    let should_exit_clone = should_exit.clone();
-    let client_clone = client.try_clone().context("Failed to clone ViGEmBus client")?;
-
-    let driver_thread = thread::spawn(move || {
-        let mut first_attempt = true;
-        while !should_exit_clone.load(Ordering::SeqCst) {
-            match run_session(&client_clone, Some((output_clone.clone(), status_clone.clone(), mac_clone.clone())), deadzone_clone.clone()) {
-                Ok(()) => break,
-                Err(_) => {
-                    if first_attempt {
-                        tray::send_toast("OBOX Controller", "Waiting for connection...");
-                    }
-                    first_attempt = false;
-                    {
-                        // Scope the guard: never hold the status lock across
-                        // the 3s sleep — the tray UI thread locks it too.
-                        let mut s = status_clone.lock().unwrap();
-                        *s = tray::ConnectionStatus::Connecting;
-                    }
-                    thread::sleep(Duration::from_secs(3));
-                }
-            }
-        }
-    });
-
-    // Run in tray mode (the console is freed inside tray::run_tray once the tray icon is created)
-    tray::run_tray(tray::TrayState {
-        output_device,
-        connection_status,
-        mac_address,
-        deadzone_enabled,
-    }).map_err(|_| anyhow::anyhow!("Failed to run tray icon"))?;
-
-    should_exit.store(true, Ordering::SeqCst);
-    let _ = driver_thread.join();
-
-    Ok(())
-}
-
-type OutputDevice = Arc<Mutex<hidapi::HidDevice>>;
-
-fn run_session(
+pub fn run_session(
     client: &Client,
-    tray_state: Option<(
-        Arc<Mutex<Option<OutputDevice>>>,
-        Arc<Mutex<tray::ConnectionStatus>>,
-        Arc<Mutex<String>>,
-    )>,
+    hooks: &SessionHooks,
     deadzone_enabled: Arc<AtomicBool>,
+    should_exit: Option<&AtomicBool>,
 ) -> Result<()> {
     let hid = hidapi::HidApi::new().context("Failed to initialize hidapi")?;
-    
+
     let mac = get_mac_address(&hid);
-    if let Some((_, _, mac_ptr)) = &tray_state {
+    if let Some(mac_ptr) = &hooks.mac_address {
         let mut m = mac_ptr.lock().unwrap();
-        *m = mac;
+        *m = mac.clone();
     }
-    
+
     let gamepad_path = find_path(&hid, 0x0001, 0x0005).ok_or_else(|| {
         anyhow::anyhow!("Controller not connected (Col01 gamepad interface not found)")
     })?;
@@ -363,23 +379,33 @@ fn run_session(
     let gp_cstr = CString::new(gamepad_path.as_bytes()).context("Invalid gamepad path")?;
     let cs_cstr = CString::new(consumer_path.as_bytes()).context("Invalid consumer path")?;
 
-    let gamepad_device = hid.open_path(&gp_cstr).context("Failed to open Col01 gamepad device")?;
+    let gamepad_device = hid
+        .open_path(&gp_cstr)
+        .context("Failed to open Col01 gamepad device")?;
     gamepad_device.set_blocking_mode(false).ok();
 
-    let output_device_inner = hid.open_path(&gp_cstr).context("Failed to open output handle")?;
+    let output_device_inner = hid
+        .open_path(&gp_cstr)
+        .context("Failed to open output handle")?;
     let output_device = Arc::new(Mutex::new(output_device_inner));
 
-    if let Some((out_ptr, _, _)) = &tray_state {
+    if let Some(out_ptr) = &hooks.output_device {
         let mut ptr = out_ptr.lock().unwrap();
         *ptr = Some(output_device.clone());
     }
 
-    let consumer_device = hid.open_path(&cs_cstr).context("Failed to open Col03 consumer")?;
+    let consumer_device = hid
+        .open_path(&cs_cstr)
+        .context("Failed to open Col03 consumer")?;
     consumer_device.set_blocking_mode(false).ok();
 
     let mut gamepad = Xbox360Wired::new(client, TargetId::XBOX360_WIRED);
-    gamepad.plugin().context("Failed to plug in virtual Xbox360")?;
-    gamepad.wait_ready().context("Virtual controller not ready")?;
+    gamepad
+        .plugin()
+        .context("Failed to plug in virtual Xbox360")?;
+    gamepad
+        .wait_ready()
+        .context("Virtual controller not ready")?;
 
     let state = Arc::new(Mutex::new(ControllerState::new(deadzone_enabled)));
     let running = Arc::new(AtomicBool::new(true));
@@ -431,17 +457,25 @@ fn run_session(
             .spawn(move || watchdog_thread(path, failed, stop))
             .context("Failed to spawn link watchdog thread")?
     };
-    log_e!("[Watchdog] Link probe started (interval={}ms)", LINK_PROBE_INTERVAL_MS);
 
-    if let Some((_, status, _)) = &tray_state {
+    if let Some(status) = &hooks.connection_status {
         let mut s = status.lock().unwrap();
-        *s = tray::ConnectionStatus::Connected;
+        *s = ConnectionStatus::Connected;
     }
-    tray::send_toast("OBOX Controller", "Connected");
+    if let Some(cb) = &hooks.on_connected {
+        cb(&mac);
+    }
 
     let mut buf = [0u8; 64];
+    let mut graceful_exit = false;
     let disconnect_reason: String;
     loop {
+        if should_exit.is_some_and(|f| f.load(Ordering::SeqCst)) {
+            graceful_exit = true;
+            disconnect_reason = "Shutdown requested".into();
+            break;
+        }
+
         if !running.load(Ordering::SeqCst) {
             disconnect_reason = "Col03 (consumer) read error".into();
             break;
@@ -487,7 +521,11 @@ fn run_session(
         }
     }
 
-    tray::send_toast("OBOX Controller", "Disconnected");
+    if !graceful_exit {
+        if let Some(cb) = &hooks.on_disconnected {
+            cb(&disconnect_reason);
+        }
+    }
 
     running.store(false, Ordering::SeqCst);
     rumble_stop.store(true, Ordering::SeqCst);
@@ -496,11 +534,13 @@ fn run_session(
     let _ = gamepad.update(&XGamepad::default());
     let _ = gamepad.unplug();
 
-    if let Some((out_ptr, status, _)) = &tray_state {
+    if let Some(out_ptr) = &hooks.output_device {
         let mut ptr = out_ptr.lock().unwrap();
         *ptr = None;
+    }
+    if let Some(status) = &hooks.connection_status {
         let mut s = status.lock().unwrap();
-        *s = tray::ConnectionStatus::Disconnected;
+        *s = ConnectionStatus::Disconnected;
     }
 
     drop(rumble_thread);
@@ -510,7 +550,14 @@ fn run_session(
     join_with_timeout(consumer_handle, Duration::from_secs(2));
     join_with_timeout(watchdog_handle, Duration::from_secs(2));
 
-    Err(anyhow::anyhow!("Controller disconnected: {}", disconnect_reason))
+    if graceful_exit {
+        Ok(())
+    } else {
+        Err(anyhow::anyhow!(
+            "Controller disconnected: {}",
+            disconnect_reason
+        ))
+    }
 }
 
 fn consumer_thread(
@@ -576,7 +623,7 @@ fn consumer_usage_to_xbox(usage: u16) -> Option<u16> {
 /// Apply 2D radial (vector) deadzone with rescaling.
 /// x, y are centered stick values (Y already inverted for XInput).
 /// deadzone=0 disables the deadzone (pass-through with clamping).
-fn radial_deadzone(x: i32, y: i32, deadzone: i32) -> (i16, i16) {
+pub fn radial_deadzone(x: i32, y: i32, deadzone: i32) -> (i16, i16) {
     if deadzone <= 0 {
         return (
             x.clamp(-32768, 32767) as i16,
@@ -598,7 +645,6 @@ fn radial_deadzone(x: i32, y: i32, deadzone: i32) -> (i16, i16) {
     let nx = x as f64 / magnitude * scale * 32767.0;
     let ny = y as f64 / magnitude * scale * 32767.0;
 
-    // Round with sign preservation (matching Python's copysign approach)
     let nx_i = (nx.abs() + 0.5) as i32;
     let ny_i = (ny.abs() + 0.5) as i32;
     (
@@ -643,7 +689,6 @@ fn update_gamepad_state(state: &Arc<Mutex<ControllerState>>, buf: &[u8]) {
     if (buttons & (1 << 13)) != 0 { btns |= XBUTTON_L3; }
     if (buttons & (1 << 14)) != 0 { btns |= XBUTTON_R3; }
 
-    // Raw stick values → centered + Y-axis inversion (XInput: UP=positive)
     let lx_raw = u16::from_le_bytes([buf[4], buf[5]]) as i32;
     let ly_raw = u16::from_le_bytes([buf[6], buf[7]]) as i32;
     let rx_raw = u16::from_le_bytes([buf[8], buf[9]]) as i32;
@@ -654,32 +699,41 @@ fn update_gamepad_state(state: &Arc<Mutex<ControllerState>>, buf: &[u8]) {
     let rx = rx_raw - STICK_CENTER;
     let ry = -(ry_raw - STICK_CENTER);
 
-    let deadzone = if s.deadzone_enabled.load(Ordering::Relaxed) { STICK_DEADZONE } else { 0 };
+    let deadzone = if s.deadzone_enabled.load(Ordering::Relaxed) {
+        STICK_DEADZONE
+    } else {
+        0
+    };
     let (new_lx, new_ly) = radial_deadzone(lx, ly, deadzone);
     let (new_rx, new_ry) = radial_deadzone(rx, ry, deadzone);
 
-    // ADC jitter filter: suppress sub-threshold stick changes
-    let (final_lx, final_ly) = if ((new_lx as i32) - (s.thumb_lx as i32)).abs() <= JITTER_TOLERANCE
-        && ((new_ly as i32) - (s.thumb_ly as i32)).abs() <= JITTER_TOLERANCE
-    {
-        (s.thumb_lx, s.thumb_ly)
-    } else {
-        (new_lx, new_ly)
-    };
-    let (final_rx, final_ry) = if ((new_rx as i32) - (s.thumb_rx as i32)).abs() <= JITTER_TOLERANCE
-        && ((new_ry as i32) - (s.thumb_ry as i32)).abs() <= JITTER_TOLERANCE
-    {
-        (s.thumb_rx, s.thumb_ry)
-    } else {
-        (new_rx, new_ry)
-    };
+    let (final_lx, final_ly) =
+        if ((new_lx as i32) - (s.thumb_lx as i32)).abs() <= JITTER_TOLERANCE
+            && ((new_ly as i32) - (s.thumb_ly as i32)).abs() <= JITTER_TOLERANCE
+        {
+            (s.thumb_lx, s.thumb_ly)
+        } else {
+            (new_lx, new_ly)
+        };
+    let (final_rx, final_ry) =
+        if ((new_rx as i32) - (s.thumb_rx as i32)).abs() <= JITTER_TOLERANCE
+            && ((new_ry as i32) - (s.thumb_ry as i32)).abs() <= JITTER_TOLERANCE
+        {
+            (s.thumb_rx, s.thumb_ry)
+        } else {
+            (new_rx, new_ry)
+        };
 
     let lt = apply_trigger(u16::from_le_bytes([buf[12], buf[13]]));
     let rt = apply_trigger(u16::from_le_bytes([buf[14], buf[15]]));
 
-    if s.gamepad_buttons != btns || s.lt != lt || s.rt != rt
-        || s.thumb_lx != final_lx || s.thumb_ly != final_ly
-        || s.thumb_rx != final_rx || s.thumb_ry != final_ry
+    if s.gamepad_buttons != btns
+        || s.lt != lt
+        || s.rt != rt
+        || s.thumb_lx != final_lx
+        || s.thumb_ly != final_ly
+        || s.thumb_rx != final_rx
+        || s.thumb_ry != final_ry
     {
         s.gamepad_buttons = btns;
         s.lt = lt;
@@ -753,21 +807,6 @@ fn rumble_heartbeat_loop(
     }
 }
 
-// ============================================================
-// Link Watchdog
-// ------------------------------------------------------------
-// A controller powered off without a graceful Bluetooth disconnect
-// leaves a "zombie" link: Windows keeps the HID device alive for
-// minutes and reads on the idle link simply time out. Writing any
-// report forces the baseband to expect an ACK; a dead controller
-// fails the write within ~1s, which unplug path uses immediately.
-//
-// Probe = LED command with every zone 0x00 (no-op): no visual side
-// effects, never collides with rumble commands (different subtype).
-// Uses its own HID handle to avoid concurrent writes.
-// ============================================================
-const LINK_PROBE_INTERVAL_MS: u64 = 500;
-
 fn watchdog_thread(path: String, failed: Arc<Mutex<Option<String>>>, stop: Arc<AtomicBool>) {
     let cstr = match CString::new(path.as_bytes()) {
         Ok(c) => c,
@@ -777,7 +816,6 @@ fn watchdog_thread(path: String, failed: Arc<Mutex<Option<String>>>, stop: Arc<A
         Ok(h) => h,
         Err(_) => return,
     };
-    // Blocking handle (default) so a dead link surfaces as a write error.
     let dev = match hid.open_path(&cstr) {
         Ok(d) => d,
         Err(_) => return,
@@ -788,7 +826,6 @@ fn watchdog_thread(path: String, failed: Arc<Mutex<Option<String>>>, stop: Arc<A
     probe[1] = 0x01; // LED command, all zones 0x00 = no-op
 
     loop {
-        // Sleep in small increments so stop stays responsive.
         for _ in 0..(LINK_PROBE_INTERVAL_MS / 10) {
             if stop.load(Ordering::SeqCst) {
                 return;
@@ -803,17 +840,14 @@ fn watchdog_thread(path: String, failed: Arc<Mutex<Option<String>>>, stop: Arc<A
     }
 }
 
-/// Join a thread with a time limit: a probe/stop write blocked on a dead
-/// Bluetooth link can stall for seconds, which must not delay teardown.
 fn join_with_timeout(handle: thread::JoinHandle<()>, timeout: Duration) {
     let deadline = Instant::now() + timeout;
     while !handle.is_finished() && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(10));
     }
-    // If still not finished, drop the handle (detach) instead of blocking.
 }
 
-fn find_path(hid: &hidapi::HidApi, usage_page: u16, usage: u16) -> Option<String> {
+pub fn find_path(hid: &hidapi::HidApi, usage_page: u16, usage: u16) -> Option<String> {
     for device in hid.device_list() {
         if device.vendor_id() == VENDOR_ID && device.product_id() == PRODUCT_ID {
             let up = device.usage_page();
@@ -827,7 +861,7 @@ fn find_path(hid: &hidapi::HidApi, usage_page: u16, usage: u16) -> Option<String
     None
 }
 
-fn get_mac_address(hid: &hidapi::HidApi) -> String {
+pub fn get_mac_address(hid: &hidapi::HidApi) -> String {
     for device in hid.device_list() {
         if device.vendor_id() == VENDOR_ID && device.product_id() == PRODUCT_ID {
             if let Some(serial) = device.serial_number() {
@@ -835,7 +869,9 @@ fn get_mac_address(hid: &hidapi::HidApi) -> String {
                     let mac_chars: Vec<char> = serial.chars().collect();
                     let mut mac = String::new();
                     for i in 0..6 {
-                        if i > 0 { mac.push(':'); }
+                        if i > 0 {
+                            mac.push(':');
+                        }
                         mac.push(mac_chars[i * 2]);
                         mac.push(mac_chars[i * 2 + 1]);
                     }
@@ -847,47 +883,21 @@ fn get_mac_address(hid: &hidapi::HidApi) -> String {
     String::new()
 }
 
-fn print_usage() {
-    println!(
-        "OBOX Bluetooth Controller -> ViGEmBus Xbox360 (v{})
-
-Usage:
-  obox-controller-driver                 Run in tray mode (auto when double-clicked)
-  obox-controller-driver --cli           Run in CLI mode
-  obox-controller-driver --no-deadzone   Disable joystick deadzone (ADC jitter filter active)
-  obox-controller-driver --hidhide-status   Show HidHide configuration
-  obox-controller-driver --hidhide-disable  Disable HidHide for OBOX
-  obox-controller-driver --debug-keys       Debug: real-time key input
-  obox-controller-driver --debug-output     Debug: vibration/LED test
-  obox-controller-driver -h, --help         Show this help
-
-Features:
-  - Col01 Gamepad + Col03 Consumer input forwarding
-  - ViGEmBus Xbox360 virtual controller
-  - Radial 2D joystick deadzone with rescaling (default ON)
-  - ADC jitter filter (always active)
-  - Rumble callback (ViGEmBus -> physical gamepad)
-  - LED control (RGB, HOME, Consumer area)
-  - HidHide integration (auto-config)
-  - Bluetooth disconnect/reconnect handling
-  - System tray mode with notifications",
-        APP_VERSION
-    );
-}
-
-fn debug_keys() -> Result<()> {
+pub fn debug_keys() -> Result<()> {
     let hid = hidapi::HidApi::new().context("Failed to initialize hidapi")?;
 
-    let gamepad_path = find_path(&hid, 0x0001, 0x0005).context("Gamepad interface (Col01) not found")?;
-    let consumer_path = find_path(&hid, 0x000C, 0x0001).context("Consumer interface (Col03) not found")?;
+    let gamepad_path =
+        find_path(&hid, 0x0001, 0x0005).context("Gamepad interface (Col01) not found")?;
+    let consumer_path =
+        find_path(&hid, 0x000C, 0x0001).context("Consumer interface (Col03) not found")?;
 
     let gp_cstr = CString::new(gamepad_path.as_bytes()).unwrap();
     let cs_cstr = CString::new(consumer_path.as_bytes()).unwrap();
 
-    let mut gamepad_device = hid.open_path(&gp_cstr).unwrap();
+    let gamepad_device = hid.open_path(&gp_cstr).context("Failed to open Col01")?;
     gamepad_device.set_blocking_mode(false).ok();
 
-    let mut consumer_device = hid.open_path(&cs_cstr).unwrap();
+    let consumer_device = hid.open_path(&cs_cstr).context("Failed to open Col03")?;
     consumer_device.set_blocking_mode(false).ok();
 
     let mut prev_gamepad_btns: u16 = 0;
@@ -904,8 +914,14 @@ fn debug_keys() -> Result<()> {
             let buttons = u16::from_le_bytes([buf[1], buf[2]]);
             let hat = buf[3] & 0x0F;
             let dpad_str = match hat {
-                0 => "UP", 1 => "UP+RIGHT", 2 => "RIGHT", 3 => "RIGHT+DOWN",
-                4 => "DOWN", 5 => "DOWN+LEFT", 6 => "LEFT", 7 => "LEFT+UP",
+                0 => "UP",
+                1 => "UP+RIGHT",
+                2 => "RIGHT",
+                3 => "RIGHT+DOWN",
+                4 => "DOWN",
+                5 => "DOWN+LEFT",
+                6 => "LEFT",
+                7 => "LEFT+UP",
                 _ => "?",
             };
 
@@ -930,15 +946,25 @@ fn debug_keys() -> Result<()> {
                 prev_gamepad_btns = btns;
 
                 let btn_names: Vec<&str> = vec![
-                    ("A", XBUTTON_A), ("B", XBUTTON_B), ("X", XBUTTON_X), ("Y", XBUTTON_Y),
-                    ("LB", XBUTTON_LB), ("RB", XBUTTON_RB), ("L3", XBUTTON_L3), ("R3", XBUTTON_R3),
+                    ("A", XBUTTON_A),
+                    ("B", XBUTTON_B),
+                    ("X", XBUTTON_X),
+                    ("Y", XBUTTON_Y),
+                    ("LB", XBUTTON_LB),
+                    ("RB", XBUTTON_RB),
+                    ("L3", XBUTTON_L3),
+                    ("R3", XBUTTON_R3),
                 ]
                 .into_iter()
                 .filter(|(_, bit)| (btns & bit) != 0)
                 .map(|(name, _)| name)
                 .collect();
 
-                let btn_str = if btn_names.is_empty() { "none".to_string() } else { btn_names.join(" ") };
+                let btn_str = if btn_names.is_empty() {
+                    "none".to_string()
+                } else {
+                    btn_names.join(" ")
+                };
 
                 println!(
                     "[Col01] btns=0x{:04X} ({}), hat={} ({}), LX={} LY={} RX={} RY={} LT={} RT={}",
@@ -961,14 +987,21 @@ fn debug_keys() -> Result<()> {
             if curr_usages != prev_consumer_usages {
                 prev_consumer_usages = curr_usages.clone();
 
-                let usage_names: Vec<String> = curr_usages.into_iter().map(|u| match u {
-                    USAGE_BACK => "0x0224(BACK)".to_string(),
-                    USAGE_MENU => "0x0040(MENU/START)".to_string(),
-                    USAGE_HOME => "0x0223(HOME/GUIDE)".to_string(),
-                    _ => format!("0x{:04X}(unknown)", u),
-                }).collect();
+                let usage_names: Vec<String> = curr_usages
+                    .into_iter()
+                    .map(|u| match u {
+                        USAGE_BACK => "0x0224(BACK)".to_string(),
+                        USAGE_MENU => "0x0040(MENU/START)".to_string(),
+                        USAGE_HOME => "0x0223(HOME/GUIDE)".to_string(),
+                        _ => format!("0x{:04X}(unknown)", u),
+                    })
+                    .collect();
 
-                let usage_str = if usage_names.is_empty() { "none".to_string() } else { usage_names.join(", ") };
+                let usage_str = if usage_names.is_empty() {
+                    "none".to_string()
+                } else {
+                    usage_names.join(", ")
+                };
 
                 println!("[Col03] usages: {}", usage_str);
             }
@@ -976,13 +1009,14 @@ fn debug_keys() -> Result<()> {
     }
 }
 
-fn debug_output() -> Result<()> {
+pub fn debug_output() -> Result<()> {
     let hid = hidapi::HidApi::new().context("Failed to initialize hidapi")?;
 
-    let gamepad_path = find_path(&hid, 0x0001, 0x0005).context("Gamepad interface (Col01) not found")?;
+    let gamepad_path =
+        find_path(&hid, 0x0001, 0x0005).context("Gamepad interface (Col01) not found")?;
 
     let gp_cstr = CString::new(gamepad_path.as_bytes()).unwrap();
-    let mut device = hid.open_path(&gp_cstr).unwrap();
+    let device = hid.open_path(&gp_cstr).context("Failed to open Col01")?;
 
     println!("Debug mode: Output command tester");
     println!("Press Ctrl+C to exit.\n");
@@ -1008,7 +1042,7 @@ fn debug_output() -> Result<()> {
         let _ = io::stdout().flush();
 
         let mut input = String::new();
-        if let Err(_) = io::stdin().read_line(&mut input) {
+        if io::stdin().read_line(&mut input).is_err() {
             break;
         }
 
@@ -1097,7 +1131,9 @@ fn debug_output() -> Result<()> {
         if let Some(c) = cmd {
             print!("Sending: ");
             for (i, &b) in c.iter().enumerate() {
-                if i > 0 { print!(" "); }
+                if i > 0 {
+                    print!(" ");
+                }
                 print!("{:02X}", b);
             }
             println!();

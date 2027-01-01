@@ -5,6 +5,31 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.0] - 2027-01-01
+
+### Breaking Changes
+
+- **Split into dedicated Tray and CLI binaries** — `obox-controller-driver.exe` is now a pure Windows GUI subsystem (`windows_subsystem = "windows"`) tray application with zero console flash and no `FreeConsole()` / `GetConsoleProcessList()` heuristics; all CLI usage (`--cli`, `--no-deadzone`, `--hidhide-status`, `--hidhide-enable`, `--hidhide-disable`, `--debug-keys`, `--debug-output`, `--help`) has moved to a dedicated console binary `obox-controller-cli.exe` (both share core logic via `src/lib.rs` and the same single-instance mutex)
+
+### Added
+
+- **Direct `\\.\HidHide` IOCTL integration** — replaced spawning `HidHideCLI.exe` with direct Win32 `DeviceIoControl` calls (`IOCTL_GET/SET_WHITELIST`, `BLACKLIST`, `ACTIVE`, `WLINVERSE`) and `CfgMgr32` (`CM_Get_Device_ID_ListW`) device enumeration (inspired by `grayver/mi-vigem`): no Administrator privileges required, zero child processes, ~1 ms round-trip, and RAII `CloseHandle` immediately after each operation so we never lock out `HidHideClient` or `mi-vigem`
+- **Event-driven HID arrival detection (`WM_DEVICECHANGE`)** — a dedicated message-only watcher thread subscribes to `GUID_DEVINTERFACE_HID` arrival events so newly paired or reconnected Bluetooth controllers wake the driver in milliseconds instead of waiting up to 3 seconds
+- **Dynamic HidHide binding on controller arrival** — hides all non-keyboard OBOX HID collections (`Col01`/`Col02`/`Col03`, excluding `Col04` keyboard) immediately before opening the controller or plugging in ViGEmBus, attempts SetupAPI `DIF_PROPERTYCHANGE` soft-restart on newly hidden devices (gracefully falling back when non-elevated), checks `IOCTL_GET_WLINVERSE` inverse mode, retries on transient `ERROR_ACCESS_DENIED` handle locks, and surfaces HidHide warnings via tray notifications instead of swallowing them silently
+- **`--hidhide-enable` CLI subcommand** — configure HidHide once and exit (useful for scripts and automation)
+
+### Fixed
+
+- **Newly Bluetooth-paired controllers were not hidden by HidHide** — previously `hidhide::ensure_enabled()` ran only once at process startup, so controllers paired after startup were never added to HidHide until restarting the driver and reconnecting
+- **Intermittent silent HidHide configuration failures** — fixed exclusive-lock sensitivity and silent failure swallowing in tray mode; `--hidhide-disable` now also cleans up OBOX blacklist entries even when the controller is disconnected
+- **Temporary duplicate default icon on tray notifications** — `send_toast()` previously created a temporary window and called `NIM_ADD`/`NIM_DELETE` with `IDI_APPLICATION`; notifications now reuse the main tray icon directly via `NIM_MODIFY` (`NIF_INFO` + `NIIF_USER | NIIF_LARGE_ICON` + `hBalloonIcon`) using the embedded joystick icon
+- **Opening the tray menu swallowed notifications** — removed the early drop when the tray menu was open; because the tray icon thread and popup menu thread are decoupled, notifications now display immediately even while the menu is open
+- **Clean tray icon removal on exit** — clicking `Exit` now cleanly removes the tray icon (`NIM_DELETE`) and joins the driver thread to unplug the virtual Xbox 360 controller
+
+### Changed
+
+- **Replaced `tray-icon`, `winit`, and `ico` with native Win32 `Shell_NotifyIconW`** — handles `TaskbarCreated` Explorer restarts, diffed tooltip updates, and embedded `.ico` decoding directly (`muda` retained for menus), cutting `obox-controller-driver.exe` release size nearly in half (~651 KB)
+
 ## [1.2.0] - 2026-10-28
 
 ### Added
