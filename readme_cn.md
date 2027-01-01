@@ -121,11 +121,13 @@ obox-controller-cli -h, --help       显示帮助
 `python/` 目录包含驱动的 Python 移植版，主要用于**协议测试和快速原型验证**。纯 CLI 模式，无系统托盘和通知功能。
 
 ```bash
-pip install hidapi vgamepad pynput
-python python/obox_middleware.py              # 运行驱动（CLI 模式）
-python python/obox_middleware.py --no-deadzone # 禁用摇杆死区
-python python/obox_middleware.py --debug-keys  # 调试按键输入
-python python/obox_middleware.py --debug-output # 调试振动/LED
+pip install hidapi vgamepad
+python python/obox_middleware.py                  # 运行驱动（CLI 模式）
+python python/obox_middleware.py --no-deadzone    # 禁用摇杆死区
+python python/obox_middleware.py --hidhide-status # 查看 HidHide 状态（直连 IOCTL）
+python python/obox_middleware.py --hidhide-enable # 立即执行 HidHide 配置并退出
+python python/obox_middleware.py --debug-keys     # 调试按键输入
+python python/obox_middleware.py --debug-output   # 调试振动/LED
 ```
 
 ## 协议文档
@@ -149,7 +151,8 @@ python python/obox_middleware.py --debug-output # 调试振动/LED
 
 ## 贡献者
 
-- **TRAE (by ByteDance)** — AI 编程助手
+- **TRAE (by ByteDance)** — AI 编程助手（v1.x）
+- **Gemini (by Google)** — AI 编程助手（v2.0.0 架构重构、直连 HidHide IOCTL、原生 Win32 托盘与双二进制拆分）
 
 ## 许可证
 

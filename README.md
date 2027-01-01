@@ -121,11 +121,13 @@ Standard console executable with clean stdout/stderr output and exit codes (neve
 The `python/` directory contains a Python port of the driver, primarily used for **protocol testing and rapid prototyping**. It is CLI-only (no system tray, no notifications).
 
 ```bash
-pip install hidapi vgamepad pynput
-python python/obox_middleware.py              # Run driver (CLI mode)
-python python/obox_middleware.py --no-deadzone # Disable joystick deadzone
-python python/obox_middleware.py --debug-keys  # Debug key input
-python python/obox_middleware.py --debug-output # Debug vibration/LED
+pip install hidapi vgamepad
+python python/obox_middleware.py                  # Run driver (CLI mode)
+python python/obox_middleware.py --no-deadzone    # Disable joystick deadzone
+python python/obox_middleware.py --hidhide-status # Show HidHide status (direct IOCTL)
+python python/obox_middleware.py --hidhide-enable # Configure HidHide now and exit
+python python/obox_middleware.py --debug-keys     # Debug key input
+python python/obox_middleware.py --debug-output   # Debug vibration/LED
 ```
 
 ## Protocol Documentation
@@ -149,7 +151,8 @@ This project relies on the following excellent open-source components:
 
 ## Contributors
 
-- **TRAE (by ByteDance)** — AI programming assistant
+- **TRAE (by ByteDance)** — AI programming assistant (v1.x)
+- **Gemini (by Google)** — AI programming assistant (v2.0.0 architecture refactoring, direct HidHide IOCTL, native Win32 tray & split binaries)
 
 ## License
 
