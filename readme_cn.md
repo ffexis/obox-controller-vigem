@@ -37,7 +37,7 @@
 - **径向 2D 死区 + ADC 抖动过滤** — 替换原有按轴线性死区，对角线方向不再非线性；始终启用抖动过滤抑制摇杆噪声
 - **振动回调** — ViGEmBus 振动通知回传至物理手柄（HID Output Report 0xB3，双马达，脉冲模式 + 定时模式）
 - **LED 控制** — RGB LED、HOME 键指示灯、消费区 LED（HID Output Report 0xB3）
-- **[HidHide](https://github.com/nefarius/HidHide) 直连 IOCTL 集成** — 直接通过 Win32 `DeviceIoControl` 读写 `\\.\HidHide`（不依赖 `HidHideCLI.exe` 子进程、无需管理员权限），手柄刚配对/接入时动态隐藏 `Col01`/`Col02`/`Col03`，检查反向模式并即用即关句柄不占锁
+- **[HidHide](https://github.com/nefarius/HidHide) 直连 IOCTL 集成** — 直接通过 Win32 `DeviceIoControl` 读写 `\\.\HidHide`（不依赖 `HidHideCLI.exe` 子进程；IOCTL 读写配置无需管理员权限，但对已枚举设备立即执行 SetupAPI 软重启需要提权——未提权时首次隐藏后重连一次手柄即可生效），手柄刚配对/接入时动态隐藏 `Col01`/`Col02`/`Col03`，检查反向模式并即用即关句柄不占锁
 - **事件驱动的蓝牙连接 / 自动重连** — 通过 `WM_DEVICECHANGE`（`GUID_DEVINTERFACE_HID`）毫秒级响应手柄接入，配合链路看门狗快速检测断电断开并自动插拔虚拟 Xbox 360 手柄
 - **独立托盘版（`obox-controller-driver.exe`）** — 纯 Windows GUI 子系统（双击零黑框），实时刷新托盘菜单（连接状态、MAC、死区开关、`Block PrintScreen Key` 开关、LED 控制），复用主托盘图标发送手柄图标通知且打开菜单不吞通知
 - **独立 CLI 版（`obox-controller-cli.exe`）** — 标准控制台程序，供终端、脚本和 AI Agent 使用，支持 `--no-deadzone`、`--hidhide-status`、`--hidhide-enable`、`--hidhide-disable`、`--debug-keys`、`--debug-output`

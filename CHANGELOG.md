@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.1] - 2027-01-01
+
+### Added
+
+- **Python middleware aligned with direct HidHide IOCTL and `WM_DEVICECHANGE`** — `python/obox_middleware.py` now talks directly to `\\.\HidHide` via `ctypes`/`DeviceIoControl` (no `HidHideCLI.exe` subprocesses), detects HID arrival via `WM_DEVICECHANGE`, dynamically hides non-keyboard OBOX collections (`Col01`/`Col02`/`Col03`, excluding `Col04`), drops the unused `pynput` dependency, and reports `APP_VERSION = "2.0.1"`. This landed on `main` (`9c37f68`) immediately after the `v2.0.0` tag was created; `v2.0.1` is the first tag to include it.
+
+### Fixed (Release & Packaging)
+
+- **Release archive now bundles `LICENSE`** — `obox-controller-driver-v2.0.1.zip` contains `obox-controller-driver.exe`, `obox-controller-cli.exe`, and `LICENSE` (the `v2.0.0` archive omitted `LICENSE`, which MITNC-1.0 requires in all copies).
+- **Complete v2.0.0 release disclosures** — documented the MIT → MITNC-1.0 relicensing under `[2.0.0]`, qualified the HidHide "no Administrator privileges" claim (IOCTL configuration vs. elevated `DIF_PROPERTYCHANGE` soft-restart), and softened the absolute "never lock out" wording regarding HidHide's single-handle exclusive lock.
+
 ## [2.0.0] - 2027-01-01
 
 ### Breaking Changes
@@ -13,7 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **Direct `\\.\HidHide` IOCTL integration** — replaced spawning `HidHideCLI.exe` with direct Win32 `DeviceIoControl` calls (`IOCTL_GET/SET_WHITELIST`, `BLACKLIST`, `ACTIVE`, `WLINVERSE`) and `CfgMgr32` (`CM_Get_Device_ID_ListW`) device enumeration (inspired by `grayver/mi-vigem`): no Administrator privileges required, zero child processes, ~1 ms round-trip, and RAII `CloseHandle` immediately after each operation so we never lock out `HidHideClient` or `mi-vigem`
+- **Direct `\\.\HidHide` IOCTL integration** — replaced spawning `HidHideCLI.exe` with direct Win32 `DeviceIoControl` calls (`IOCTL_GET/SET_WHITELIST`, `BLACKLIST`, `ACTIVE`, `WLINVERSE`) and `CfgMgr32` (`CM_Get_Device_ID_ListW`) device enumeration (inspired by `grayver/mi-vigem`): IOCTL configuration requires no Administrator privileges, zero child processes, ~1 ms round-trip, and RAII `CloseHandle` immediately after each operation plus retry on `ERROR_ACCESS_DENIED` to minimize contention with `HidHideClient` or `mi-vigem` over HidHide's exclusive handle (the SetupAPI `DIF_PROPERTYCHANGE` soft-restart step itself still requires elevation; non-elevated runs fall back cleanly and apply fully after reconnecting the controller)
 - **Event-driven HID arrival detection (`WM_DEVICECHANGE`)** — a dedicated message-only watcher thread subscribes to `GUID_DEVINTERFACE_HID` arrival events so newly paired or reconnected Bluetooth controllers wake the driver in milliseconds instead of waiting up to 3 seconds
 - **Dynamic HidHide binding on controller arrival** — hides all non-keyboard OBOX HID collections (`Col01`/`Col02`/`Col03`, excluding `Col04` keyboard) immediately before opening the controller or plugging in ViGEmBus, attempts SetupAPI `DIF_PROPERTYCHANGE` soft-restart on newly hidden devices (gracefully falling back when non-elevated), checks `IOCTL_GET_WLINVERSE` inverse mode, retries on transient `ERROR_ACCESS_DENIED` handle locks, and surfaces HidHide warnings via tray notifications instead of swallowing them silently
 - **`--hidhide-enable` CLI subcommand** — configure HidHide once and exit (useful for scripts and automation)
@@ -29,6 +40,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **Replaced `tray-icon`, `winit`, and `ico` with native Win32 `Shell_NotifyIconW`** — handles `TaskbarCreated` Explorer restarts, diffed tooltip updates, and embedded `.ico` decoding directly (`muda` retained for menus), cutting `obox-controller-driver.exe` release size nearly in half (~651 KB)
+- **Relicensed from MIT to MITNC-1.0 (`LicenseRef-MITNC-1.0`)** — source-available license with an explicit exclusion of Anthropic/Claude and mandatory notice/license flow-down (`f3735f6`); not an OSI-approved license, and redistributors must bundle `LICENSE`
 
 ## [1.2.0] - 2026-10-28
 

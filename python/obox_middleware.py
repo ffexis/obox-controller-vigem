@@ -1,12 +1,13 @@
 r"""
-OBOX Bluetooth Controller -> ViGEmBus Xbox360 Middleware (Python v2.0.0)
+OBOX Bluetooth Controller -> ViGEmBus Xbox360 Middleware (Python v2.0.1)
 ========================================================================
 Reads HID input from OBOX Bluetooth controller (VID=0x0A5C PID=0x4502),
 forwards as Xbox 360 virtual gamepad via ViGEmBus.
 
 Aligned with the Rust v2.0.0 implementation:
   - Direct Win32 `\\.\HidHide` IOCTL integration via ctypes (no HidHideCLI.exe,
-    no Administrator privileges required, immediate CloseHandle, inverse-mode check)
+    IOCTL config needs no elevation; SetupAPI soft-restart needs Administrator,
+    immediate CloseHandle, inverse-mode check)
   - Event-driven HID arrival detection via `WM_DEVICECHANGE` (`GUID_DEVINTERFACE_HID`)
   - Dynamic HidHide binding on controller arrival for Col01/Col02/Col03
     (excluding Col04 keyboard), with best-effort SetupAPI soft-restart
@@ -46,7 +47,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Optional, Tuple, List
 
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.0.1"
 
 VIGEM_DOWNLOAD_URL = "https://github.com/nefarius/ViGEmBus/releases"
 
